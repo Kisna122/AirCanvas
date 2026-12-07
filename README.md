@@ -2,6 +2,11 @@
 
 A Python desktop application that uses a webcam, OpenCV and MediaPipe hand landmarks to draw in the air and interact with a digital drawing board.
 
+
+## Visual demonstration
+
+Recommended captures: air drawing in progress and the gesture-controlled tool dock. Use a neutral background and avoid publishing identifiable people or private information. Actual webcam captures are not yet included.
+
 ## Features
 
 - Real-time single-hand landmark tracking and mirrored camera view.
