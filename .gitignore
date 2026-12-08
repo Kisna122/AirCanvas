@@ -1,7 +1,5 @@
-.venv/
-venv/
 __pycache__/
-*.py[cod]
-handgature-*.png
+*.pyc
+.venv/
+output/
 *.task
-.env

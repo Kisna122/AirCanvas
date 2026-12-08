@@ -1,689 +1,317 @@
-"""Camera-based gesture drawing board built with OpenCV and MediaPipe Tasks."""
-
-from __future__ import annotations
-
+"""AirCanvas desktop whiteboard with optional MediaPipe hand tracking."""
 import argparse
 import time
-import urllib.error
-import urllib.request
+import math
 from pathlib import Path
-
 import cv2
-import mediapipe as mp
 import numpy as np
-from mediapipe.tasks.python import vision
-from mediapipe.tasks.python.core.base_options import BaseOptions
-from mediapipe.tasks.python.vision.hand_landmarker import (
-    HandLandmarker,
-    HandLandmarkerOptions,
-    HandLandmarkerResult,
-)
+from board import Board
+from gestures import classify, Stability
+from tracking import Tracker
 
+W,H=1280,800
+X,Y,BW,BH=202,66,1060,660
+WINDOW='AirCanvas | Gesture whiteboard'
+SELECT_DWELL = 1.1
+BOARD_WIDTH = 1202
+HELLO_DWELL = .8
+PALETTE={'Black':(24,24,24),'White':(250,250,250),'Red':(65,65,230),'Blue':(235,110,45),'Green':(75,175,35),'Yellow':(35,200,245)}
+SHAPES={'Line','Rectangle','Circle'}
+LINKS=[(0,1),(1,2),(2,3),(3,4),(0,5),(5,6),(6,7),(7,8),(5,9),(9,10),(10,11),(11,12),(9,13),(13,14),(14,15),(15,16),(13,17),(0,17),(17,18),(18,19),(19,20)]
 
-MODEL_URL = (
-    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
-    "hand_landmarker/float16/1/hand_landmarker.task"
-)
-MODEL_PATH = Path.home() / ".cache" / "handgature" / "hand_landmarker.task"
-WINDOW_NAME = "Handgature - Digital Board"
-PANEL_WIDTH = 186
-DWELL_SELECT_SECONDS = 0.55
-MENU_ITEMS = [
-    ("RED", "Red"),
-    ("GREEN", "Green"),
-    ("BLUE", "Blue"),
-    ("YELLOW", "Yellow"),
-    ("WHITE", "White"),
-    ("ERASER", "Erase"),
-    ("RAINBOW", "Rainbow"),
-    ("SMALLER", "Brush -"),
-    ("BIGGER", "Brush +"),
-    ("UNDO", "Undo"),
-    ("CLEAR", "Clear"),
-    ("SAVE", "Save"),
-    ("CLOSE", "Close"),
-]
+class App:
+    def __init__(self,tracker=None,welcome=False):
+        self.board=Board(BOARD_WIDTH,BH); self.tracker=tracker
+        self.welcome=welcome; self.welcome_at=time.monotonic(); self.hello_since=None; self.release_palm=False; self.palm_release_since=None
+        self.mode='Whiteboard'; self.tool='Pen'; self.color='Black'; self.brush=5; self.eraser=24
+        self.sensitivity=150; self.preview=True; self.skeleton=True; self.toolbar=True; self.settings=False
+        self.stability=Stability(); self.palm_latched=False; self.hover=None; self.hover_since=0; self.hover_done=False
+        self.start=None; self.last=None; self.stroke_tool=None; self.stroke_color=None; self.stroke_size=5
+        self.mouse_down=False; self.mouse_until=0; self.smooth=None; self.cursor=None; self.pose='Pause'; self.hitboxes=[]
+        self.confirm=False; self.running=True; self.message='Ready'; self.fps=0; self.hue=0
+        self.out=Path(__file__).resolve().parent/'output'; self.out.mkdir(exist_ok=True)
+    def end(self,commit=True):
+        if self.start is not None and self.stroke_tool in SHAPES and commit:
+            self.board.paint(self.start,self.last,self.stroke_color,self.stroke_size,self.stroke_tool)
+        self.board.end(); self.start=self.last=self.stroke_tool=None
+    def viewport(self):
+        # Same logical board in both layouts, scaled uniformly to fit.
+        return (X,Y,BW,round(BH*BW/BOARD_WIDTH)) if self.toolbar else (60,Y,BOARD_WIDTH,BH)
+    def inside(self,p):
+        x,y,w,h=self.viewport()
+        return x<=p[0]<x+w and y<=p[1]<y+h and self.hit(p) is None
+    def start_drawing(self):
+        self.welcome=False; self.release_palm=True; self.palm_latched=True
+        self.stability=Stability(); self.hover=None; self.cursor=None; self.message='Welcome! Ready to draw.'
 
-COLORS: list[tuple[str, tuple[int, int, int]]] = [
-    ("RED", (50, 55, 245)),
-    ("GREEN", (40, 220, 60)),
-    ("BLUE", (245, 70, 45)),
-    ("YELLOW", (40, 225, 255)),
-    ("WHITE", (245, 245, 245)),
-]
-HAND_CONNECTIONS = (
-    (0, 1), (1, 2), (2, 3), (3, 4),
-    (0, 5), (5, 6), (6, 7), (7, 8),
-    (5, 9), (9, 10), (10, 11), (11, 12),
-    (9, 13), (13, 14), (14, 15), (15, 16),
-    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20),
-)
-
-
-def ensure_hand_model(model_path: Path) -> Path:
-    """Fetch the official hand landmark model once when it is not cached."""
-    if model_path.is_file():
-        return model_path
-
-    model_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = model_path.with_suffix(".download")
-    print("Downloading the MediaPipe hand model (first run only)...")
-    try:
-        urllib.request.urlretrieve(MODEL_URL, temporary_path)
-        temporary_path.replace(model_path)
-    except (OSError, urllib.error.URLError) as error:
-        temporary_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            "Could not download the hand tracking model. Check your internet "
-            "connection and try again."
-        ) from error
-    print(f"Hand model cached at {model_path}")
-    return model_path
-
-
-class HandgatureBoard:
-    """Render a webcam feed, gesture dock, and hand-controlled ink."""
-
-    def __init__(self, camera_index: int = 0, model_path: Path = MODEL_PATH) -> None:
-        self.camera_index = camera_index
-        self.model_path = model_path
-        self.capture: cv2.VideoCapture | None = None
-        self.detector: HandLandmarker | None = None
-        self.drawing_layer: np.ndarray | None = None
-        self.current_color = COLORS[-1][1]
-        self.current_color_name = COLORS[-1][0]
-        self.brush_size = 5
-        self.eraser_enabled = False
-        self.rainbow_enabled = False
-        self.rainbow_hue = 0
-        self.previous_point: tuple[int, int] | None = None
-        self.smoothed_point: tuple[int, int] | None = None
-        self.drawing_active = False
-        self.menu_open = False
-        self.confirm_clear = False
-        self.menu_hitboxes: list[tuple[tuple[int, int, int, int], str]] = []
-        self.confirm_hitboxes: list[tuple[tuple[int, int, int, int], str]] = []
-        self.open_palm_since: float | None = None
-        self.open_palm_latched = False
-        self.menu_cursor: tuple[int, int] | None = None
-        self.fist_latched = False
-        self.hovered_action: str | None = None
-        self.hover_started_at = 0.0
-        self.hover_progress = 0.0
-        self.stroke_history: list[np.ndarray] = []
-        self.max_history = 12
-        self.save_requested = False
-        self.running = True
-        self.last_timestamp_ms = 0
-
-    def _create_detector(self) -> HandLandmarker:
-        model_path = ensure_hand_model(self.model_path)
-        options = HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=str(model_path)),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=1,
-            min_hand_detection_confidence=0.55,
-            min_hand_presence_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
-        return HandLandmarker.create_from_options(options)
-
-    def _apply_action(self, action: str) -> None:
-        if action == "ERASER":
-            self.eraser_enabled = True
-            self.rainbow_enabled = False
-        elif action == "RAINBOW":
-            self.rainbow_enabled = not self.rainbow_enabled
-            self.eraser_enabled = False
-        elif action == "SMALLER":
-            self.brush_size = max(1, self.brush_size - 1)
-        elif action == "BIGGER":
-            self.brush_size = min(40, self.brush_size + 1)
-        elif action == "UNDO":
-            self._undo()
-        elif action == "CLEAR":
-            self.confirm_clear = True
-            self.menu_open = False
-            self.previous_point = None
-        elif action == "SAVE":
-            self.save_requested = True
-            self.menu_open = False
-        elif action == "CLOSE":
-            self.menu_open = False
-        else:
-            for name, color in COLORS:
-                if action == name:
-                    self.current_color_name = name
-                    self.current_color = color
-                    self.eraser_enabled = False
-                    self.rainbow_enabled = False
-                    break
-
-    def _remember_drawing(self) -> None:
-        if self.drawing_layer is not None:
-            self.stroke_history.append(self.drawing_layer.copy())
-            if len(self.stroke_history) > self.max_history:
-                self.stroke_history.pop(0)
-
-    def _undo(self) -> None:
-        if not self.stroke_history or self.drawing_layer is None:
+    def paint(self,p,quick=False):
+        if not self.inside(p) or self.confirm:
+            self.end(False); return
+        x,y,w,h=self.viewport(); q=(min(BOARD_WIDTH-1,int((p[0]-x)*BOARD_WIDTH/w)),min(BH-1,int((p[1]-y)*BH/h))); tool='Eraser' if quick else self.tool
+        if self.stroke_tool!=tool: self.end(False)
+        if self.start is None:
+            self.board.begin(); self.start=self.last=q; self.stroke_tool=tool
+            self.stroke_color=PALETTE.get(self.color,PALETTE['Black']); self.stroke_size=self.eraser if tool=='Eraser' else self.brush
+        if tool not in SHAPES:
+            if self.color=='Rainbow' and tool!='Eraser':
+                self.hue=(self.hue+2)%180
+                self.stroke_color=tuple(int(v) for v in cv2.cvtColor(np.uint8([[[self.hue,240,245]]]),cv2.COLOR_HSV2BGR)[0,0])
+            self.board.paint(self.last,q,self.stroke_color,self.stroke_size,tool)
+        self.last=q
+    def action(self,a):
+        self.end(); self.hover=None
+        if self.welcome:
+            if a=='Start drawing': self.start_drawing()
             return
-        self.drawing_layer = self.stroke_history.pop()
-        self.previous_point = None
-        self.smoothed_point = None
-        print("Undid the last stroke or board change.")
-
-    def _clear_board(self) -> None:
-        if self.drawing_layer is not None:
-            self._remember_drawing()
-            self.drawing_layer.fill(0)
-        self.previous_point = None
-        self.smoothed_point = None
-        self.confirm_clear = False
-        print("Board cleared.")
-
-    @staticmethod
-    def _draw_panel(
-        frame: np.ndarray,
-        top_left: tuple[int, int],
-        bottom_right: tuple[int, int],
-        color: tuple[int, int, int],
-    ) -> None:
-        border = tuple(min(255, channel + 22) for channel in color)
-        cv2.rectangle(frame, top_left, bottom_right, color, -1)
-        cv2.rectangle(frame, top_left, bottom_right, border, 1)
-
-    def _draw_interface(self, frame: np.ndarray, tracking: bool) -> None:
-        height, width = frame.shape[:2]
-        overlay = frame.copy()
-        self._draw_panel(overlay, (16, 16), (width - 16, 66), (24, 27, 31))
-        self._draw_panel(overlay, (16, 82), (PANEL_WIDTH, height - 74), (24, 27, 31))
-        cv2.addWeighted(overlay, 0.88, frame, 0.12, 0, frame)
-
-        cv2.circle(frame, (39, 41), 10, (195, 219, 122), -1, cv2.LINE_AA)
-        cv2.circle(frame, (39, 41), 4, (24, 27, 31), -1, cv2.LINE_AA)
-        cv2.putText(frame, "GESTURE STUDIO", (58, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (245, 246, 239), 2, cv2.LINE_AA)
-
-        active_tool = "ERASER" if self.eraser_enabled else "RAINBOW" if self.rainbow_enabled else self.current_color_name
-        state = "HAND CONNECTED" if tracking else "SHOW YOUR HAND"
-        state_color = (120, 220, 170) if tracking else (156, 165, 171)
-        badge_left = max(225, width - 200)
-        self._draw_panel(frame, (badge_left, 27), (badge_left + 169, 55), (38, 43, 46))
-        cv2.circle(frame, (badge_left + 14, 41), 4, state_color, -1, cv2.LINE_AA)
-        cv2.putText(frame, state, (badge_left + 26, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (222, 226, 218), 1, cv2.LINE_AA)
-
-        cv2.putText(frame, "YOUR BOARD", (31, 119), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (149, 161, 162), 1, cv2.LINE_AA)
-        cv2.putText(frame, "Air canvas", (31, 153), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (241, 241, 232), 2, cv2.LINE_AA)
-        cv2.line(frame, (31, 171), (PANEL_WIDTH - 15, 171), (59, 64, 66), 1, cv2.LINE_AA)
-
-        color = (150, 152, 149) if self.eraser_enabled else (115, 220, 190) if self.rainbow_enabled else self.current_color
-        cv2.circle(frame, (43, 201), 8, color, -1, cv2.LINE_AA)
-        cv2.putText(frame, f"{active_tool}  /  {self.brush_size}px", (60, 206), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (234, 237, 228), 1, cv2.LINE_AA)
-        cv2.putText(frame, "GESTURES", (31, 250), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (149, 161, 162), 1, cv2.LINE_AA)
-
-        hints = [
-            ("ONE FINGER", "draw a stroke"),
-            ("OPEN PALM", "open / close dock"),
-            ("TWO FINGERS", "point and hold to select"),
-            ("FIST", "increase brush size"),
-        ]
-        y = 281
-        for gesture, description in hints:
-            cv2.putText(frame, gesture, (31, y), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (194, 215, 167), 1, cv2.LINE_AA)
-            cv2.putText(frame, description, (31, y + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (175, 181, 176), 1, cv2.LINE_AA)
-            y += 55
-
-        cv2.putText(frame, "KEYBOARD BACKUP", (31, height - 135), cv2.FONT_HERSHEY_SIMPLEX, 0.37, (149, 161, 162), 1, cv2.LINE_AA)
-        cv2.putText(frame, "1-5 color   E erase   R rainbow", (31, height - 110), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (204, 207, 199), 1, cv2.LINE_AA)
-        cv2.putText(frame, "C clear   Z undo   S save   Q quit", (31, height - 91), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (204, 207, 199), 1, cv2.LINE_AA)
-
-        self.menu_hitboxes.clear()
-        self.confirm_hitboxes.clear()
-        if self.menu_open:
-            self._draw_gesture_menu(frame)
-        elif self.confirm_clear:
-            self._draw_clear_confirmation(frame)
-
-        if self.menu_cursor is not None:
-            cv2.circle(frame, self.menu_cursor, 13, (215, 239, 159), 2, cv2.LINE_AA)
-            cv2.circle(frame, self.menu_cursor, 4, (215, 239, 159), -1, cv2.LINE_AA)
-
-    def _draw_gesture_menu(self, frame: np.ndarray) -> None:
-        height, width = frame.shape[:2]
-        left, right = 18, width - 18
-        top, bottom = 82, min(262, height - 14)
-        overlay = frame.copy()
-        self._draw_panel(overlay, (left, top), (right, bottom), (23, 27, 29))
-        cv2.addWeighted(overlay, 0.96, frame, 0.04, 0, frame)
-        cv2.putText(frame, "GESTURE DOCK", (left + 18, top + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (195, 219, 122), 1, cv2.LINE_AA)
-        cv2.putText(frame, "One finger to select  ·  Open palm to close", (left + 155, top + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (187, 194, 190), 1, cv2.LINE_AA)
-
-        available_width = right - left - 24
-        columns = 7
-        gap = 7
-        cell_width = (available_width - (columns - 1) * gap) // columns
-        cell_height = 54
-        for index, (action, label) in enumerate(MENU_ITEMS):
-            row, column = divmod(index, columns)
-            x1 = left + 12 + column * (cell_width + gap)
-            y1 = top + 43 + row * (cell_height + 8)
-            rect = (x1, y1, x1 + cell_width, y1 + cell_height)
-            active = (
-                action == self.current_color_name and not self.eraser_enabled and not self.rainbow_enabled
-                or action == "ERASER" and self.eraser_enabled
-                or action == "RAINBOW" and self.rainbow_enabled
-            )
-            hovered = self.menu_cursor is not None and x1 <= self.menu_cursor[0] <= rect[2] and y1 <= self.menu_cursor[1] <= rect[3]
-            fill = (54, 60, 55) if hovered else (43, 48, 48) if active else (33, 38, 39)
-            self._draw_panel(frame, (x1, y1), (rect[2], rect[3]), fill)
-            if self.hovered_action == action:
-                progress_width = int((rect[2] - rect[0] - 8) * self.hover_progress)
-                cv2.rectangle(frame, (x1 + 4, rect[3] - 5), (x1 + 4 + progress_width, rect[3] - 3), (195, 219, 122), -1)
-            if action in {name for name, _ in COLORS}:
-                swatch = next(color for name, color in COLORS if name == action)
-                cv2.circle(frame, (x1 + 16, y1 + 27), 7, swatch, -1, cv2.LINE_AA)
-                text_x = x1 + 29
-            else:
-                text_x = x1 + 10
-            text_color = (225, 232, 214) if active or hovered else (224, 226, 220)
-            cv2.putText(frame, label, (text_x, y1 + 33), cv2.FONT_HERSHEY_SIMPLEX, 0.39, text_color, 1, cv2.LINE_AA)
-            self.menu_hitboxes.append((rect, action))
-
-    def _draw_clear_confirmation(self, frame: np.ndarray) -> None:
-        height, width = frame.shape[:2]
-        box_width, box_height = min(430, width - 36), 165
-        left = (width - box_width) // 2
-        top = (height - box_height) // 2
-        overlay = frame.copy()
-        self._draw_panel(overlay, (left, top), (left + box_width, top + box_height), (25, 29, 31))
-        cv2.addWeighted(overlay, 0.97, frame, 0.03, 0, frame)
-        cv2.putText(frame, "CLEAR THE BOARD?", (left + 22, top + 39), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (247, 232, 217), 2, cv2.LINE_AA)
-        cv2.putText(frame, "Point with two fingers and hold to select.", (left + 22, top + 67), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (190, 195, 190), 1, cv2.LINE_AA)
-        confirm = (left + 20, top + 92, left + box_width // 2 - 7, top + 143)
-        cancel = (left + box_width // 2 + 7, top + 92, left + box_width - 20, top + 143)
-        for rect, label, action, fill in (
-            (confirm, "HOLD TO CLEAR", "CONFIRM", (92, 63, 54)),
-            (cancel, "CANCEL", "CANCEL", (48, 57, 55)),
-        ):
-            hovered = self.menu_cursor is not None and rect[0] <= self.menu_cursor[0] <= rect[2] and rect[1] <= self.menu_cursor[1] <= rect[3]
-            selected_fill = (118, 79, 62) if action == "CONFIRM" else (64, 77, 70)
-            self._draw_panel(frame, (rect[0], rect[1]), (rect[2], rect[3]), selected_fill if hovered else fill)
-            if self.hovered_action == action:
-                progress_width = int((rect[2] - rect[0] - 8) * self.hover_progress)
-                cv2.rectangle(frame, (rect[0] + 4, rect[3] - 5), (rect[0] + 4 + progress_width, rect[3] - 3), (195, 219, 122), -1)
-            cv2.putText(frame, label, (rect[0] + 12, rect[1] + 32), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (239, 240, 230), 1, cv2.LINE_AA)
-            self.confirm_hitboxes.append((rect, action))
-
-    def _draw_hand(self, frame: np.ndarray, landmarks: list[object]) -> tuple[int, int]:
-        height, width = frame.shape[:2]
-        points = [
-            (int(point.x * width), int(point.y * height))
-            for point in landmarks
-        ]
-        for start, end in HAND_CONNECTIONS:
-            cv2.line(frame, points[start], points[end], (245, 245, 242), 2, cv2.LINE_AA)
-        for point in points:
-            cv2.circle(frame, point, 4, (45, 55, 245), -1, cv2.LINE_AA)
-            cv2.circle(frame, point, 4, (248, 248, 245), 1, cv2.LINE_AA)
-        return points[8]
-
-    def _draw_stroke(self, point: tuple[int, int]) -> None:
-        if self.drawing_layer is None:
-            return
-        stroke_color = (0, 0, 0, 0) if self.eraser_enabled else (*self.current_color, 255)
-        thickness = max(8, self.brush_size * 4) if self.eraser_enabled else self.brush_size
-        if self.previous_point is None:
-            self._remember_drawing()
-            cv2.circle(
-                self.drawing_layer,
-                point,
-                max(1, thickness // 2),
-                stroke_color,
-                -1,
-                cv2.LINE_AA,
-            )
-        else:
-            cv2.line(
-                self.drawing_layer,
-                self.previous_point,
-                point,
-                stroke_color,
-                thickness,
-                cv2.LINE_AA,
-            )
-        self.previous_point = point
-
-    def _composite_ink(self, frame: np.ndarray) -> np.ndarray:
-        if self.drawing_layer is None:
-            return frame
-        alpha = self.drawing_layer[:, :, 3:4].astype(np.float32) / 255.0
-        blended = (
-            frame.astype(np.float32) * (1.0 - alpha)
-            + self.drawing_layer[:, :, :3].astype(np.float32) * alpha
-        )
-        return np.clip(blended, 0, 255).astype(np.uint8)
-
-    def _draw_footer(self, frame: np.ndarray, tracking: bool) -> None:
-        height, width = frame.shape[:2]
-        top = height - 44
-        overlay = frame.copy()
-        self._draw_panel(overlay, (PANEL_WIDTH + 20, top), (width - 18, height - 12), (24, 27, 31))
-        cv2.addWeighted(overlay, 0.86, frame, 0.14, 0, frame)
-        hint = "Point with one finger and move to draw" if tracking else "Bring one hand into view"
-        if self.menu_open:
-            hint = "Point with two fingers and hold briefly to select"
-        elif self.confirm_clear:
-            hint = "Point with two fingers at CLEAR or CANCEL"
-        elif self.drawing_active:
-            hint = "Drawing  ·  lift your index finger to stop"
-        cv2.putText(
-            frame,
-            hint,
-            (PANEL_WIDTH + 39, height - 23),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.46,
-            (222, 226, 218),
-            1,
-            cv2.LINE_AA,
-        )
-
-    @staticmethod
-    def _is_open_palm(landmarks: list[object]) -> bool:
-        extended = sum(
-            landmarks[tip].y < landmarks[pip].y
-            for tip, pip in ((8, 6), (12, 10), (16, 14), (20, 18))
-        )
-        thumb_span = float(
-            np.hypot(
-                landmarks[4].x - landmarks[5].x,
-                landmarks[4].y - landmarks[5].y,
-            )
-        )
-        return extended >= 3 and thumb_span > 0.09
-
-    @staticmethod
-    def _is_pointing(landmarks: list[object]) -> bool:
-        index_extended = landmarks[8].y < landmarks[6].y
-        other_fingers_folded = all(
-            landmarks[tip].y > landmarks[pip].y
-            for tip, pip in ((12, 10), (16, 14), (20, 18))
-        )
-        return index_extended and other_fingers_folded
-
-    @staticmethod
-    def _is_two_finger_select(landmarks: list[object]) -> bool:
-        index_and_middle_extended = all(
-            landmarks[tip].y < landmarks[pip].y
-            for tip, pip in ((8, 6), (12, 10))
-        )
-        other_fingers_folded = all(
-            landmarks[tip].y > landmarks[pip].y
-            for tip, pip in ((16, 14), (20, 18))
-        )
-        return index_and_middle_extended and other_fingers_folded
-
-    @staticmethod
-    def _is_fist(landmarks: list[object]) -> bool:
-        folded_fingers = sum(
-            landmarks[tip].y > landmarks[pip].y
-            for tip, pip in ((8, 6), (12, 10), (16, 14), (20, 18))
-        )
-        return folded_fingers == 4
-
-    def _select_dock_item(self, point: tuple[int, int]) -> None:
-        for (left, top, right, bottom), action in self.menu_hitboxes:
-            if left <= point[0] <= right and top <= point[1] <= bottom:
-                self._apply_action(action)
-                self.menu_open = False
-                return
-
-    def _select_confirmation(self, point: tuple[int, int]) -> None:
-        for (left, top, right, bottom), action in self.confirm_hitboxes:
-            if left <= point[0] <= right and top <= point[1] <= bottom:
-                if action == "CONFIRM":
-                    self._clear_board()
-                else:
-                    self.confirm_clear = False
-                return
-
-    def _update_hover_selection(
-        self,
-        point: tuple[int, int],
-        hitboxes: list[tuple[tuple[int, int, int, int], str]],
-    ) -> None:
-        action = next(
-            (
-                action
-                for (left, top, right, bottom), action in hitboxes
-                if left <= point[0] <= right and top <= point[1] <= bottom
-            ),
-            None,
-        )
-        now = time.monotonic()
-        if action != self.hovered_action:
-            self.hovered_action = action
-            self.hover_started_at = now
-            self.hover_progress = 0.0
-            return
-        if action is None:
-            self.hover_progress = 0.0
-            return
-
-        self.hover_progress = min(
-            1.0,
-            (now - self.hover_started_at) / DWELL_SELECT_SECONDS,
-        )
-        if self.hover_progress >= 1.0:
-            if self.menu_open:
-                self._select_dock_item(point)
-            elif self.confirm_clear:
-                self._select_confirmation(point)
-            self.hovered_action = None
-            self.hover_progress = 0.0
-
-    def _handle_hand(self, result: HandLandmarkerResult, frame: np.ndarray) -> None:
-        self.drawing_active = False
-        if not result.hand_landmarks:
-            self.previous_point = None
-            self.smoothed_point = None
-            self.open_palm_since = None
-            self.open_palm_latched = False
-            self.fist_latched = False
-            self.menu_cursor = None
-            self.hovered_action = None
-            self.hover_progress = 0.0
-            return
-
-        landmarks = result.hand_landmarks[0]
-        height, width = frame.shape[:2]
-        tip = self._draw_hand(frame, landmarks)
-        open_palm = self._is_open_palm(landmarks)
-        pointing = self._is_pointing(landmarks)
-        two_finger_select = self._is_two_finger_select(landmarks)
-        fist = self._is_fist(landmarks)
-        index = landmarks[8]
-        cursor = (int(index.x * width), int(index.y * height))
-        self.menu_cursor = cursor if self.menu_open or self.confirm_clear else None
-
-        if open_palm:
-            if self.open_palm_since is None:
-                self.open_palm_since = time.monotonic()
-            elif not self.open_palm_latched and time.monotonic() - self.open_palm_since >= 0.65:
-                self.menu_open = not self.menu_open
-                self.confirm_clear = False
-                self.open_palm_latched = True
-                self.previous_point = None
-                self.smoothed_point = None
-                self.hovered_action = None
-                self.hover_progress = 0.0
-                self.menu_cursor = cursor if self.menu_open else None
-            self.previous_point = None
-            self.smoothed_point = None
-            self.fist_latched = False
-            return
-        else:
-            self.open_palm_since = None
-            self.open_palm_latched = False
-
-        if fist:
-            if not self.fist_latched:
-                self.brush_size = min(40, self.brush_size + 1)
-                self.fist_latched = True
-            self.previous_point = None
-            self.smoothed_point = None
-            self.drawing_active = False
-            return
-        self.fist_latched = False
-
-        if self.menu_open:
-            self.previous_point = None
-            if not two_finger_select:
-                self.hovered_action = None
-                self.hover_progress = 0.0
-            else:
-                self._update_hover_selection(cursor, self.menu_hitboxes)
-            return
-        if self.confirm_clear:
-            self.previous_point = None
-            if not two_finger_select:
-                self.hovered_action = None
-                self.hover_progress = 0.0
-            else:
-                self._update_hover_selection(cursor, self.confirm_hitboxes)
-            return
-
-        if self.rainbow_enabled:
-            self.rainbow_hue = (self.rainbow_hue + 3) % 180
-            hsv_color = np.uint8([[[self.rainbow_hue, 235, 255]]])
-            bgr_color = cv2.cvtColor(hsv_color, cv2.COLOR_HSV2BGR)[0, 0]
-            self.current_color = tuple(int(value) for value in bgr_color)
-
-        if pointing:
-            self.drawing_active = True
-            if self.smoothed_point is None:
-                self.smoothed_point = tip
-            else:
-                self.smoothed_point = (
-                    int(self.smoothed_point[0] * 0.35 + tip[0] * 0.65),
-                    int(self.smoothed_point[1] * 0.35 + tip[1] * 0.65),
-                )
-            self._draw_stroke(self.smoothed_point)
-        else:
-            self.previous_point = None
-            self.smoothed_point = None
-
-        label = "DRAWING" if self.drawing_active else "ONE FINGER TO DRAW"
-        label_y = max(133, min(height - 70, tip[1] - 18))
-        cv2.putText(
-            frame,
-            label,
-            (max(8, min(width - 180, tip[0] + 14)), label_y),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (70, 235, 250),
-            2,
-            cv2.LINE_AA,
-        )
-
-    def _save_board(self, frame: np.ndarray) -> None:
-        output = frame.copy()
-        filename = f"handgature-{time.strftime('%Y%m%d-%H%M%S')}.png"
-        if cv2.imwrite(filename, output):
-            print(f"Saved board to {Path(filename).resolve()}")
-        else:
-            print("Could not save the board image.")
-
-    def _handle_key(self, key: int) -> None:
-        if key in (ord("q"), 27):
-            self.running = False
-        elif key == ord("c"):
-            self._clear_board()
-        elif key == ord("s"):
-            self.save_requested = True
-        elif key == ord("z"):
-            self._undo()
-        elif key == ord("e"):
-            self.eraser_enabled = not self.eraser_enabled
-            self.rainbow_enabled = False
-        elif key == ord("r"):
-            self.rainbow_enabled = not self.rainbow_enabled
-            self.eraser_enabled = False
-        elif key in (ord("+"), ord("="), ord("]")):
-            self.brush_size = min(40, self.brush_size + 1)
-        elif key in (ord("-"), ord("_"), ord("[")):
-            self.brush_size = max(1, self.brush_size - 1)
-        elif ord("1") <= key <= ord("5"):
-            self._apply_action(COLORS[key - ord("1")][0])
-
-    def run(self) -> None:
-        self.capture = cv2.VideoCapture(self.camera_index)
-        if not self.capture.isOpened():
-            raise RuntimeError(
-                f"Could not open camera {self.camera_index}. Check the camera "
-                "connection or try --camera 1."
-            )
-        self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-
+        if self.confirm and a not in ('Confirm clear','Cancel'): return
         try:
-            self.detector = self._create_detector()
-            cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-            print("Handgature is running. One finger draws; two fingers select; a fist increases brush size.")
-            print("Hold an open palm briefly to open or close the gesture dock.")
-            print("Keys: 1-5 colors | E eraser | R rainbow | +/- brush | C clear | Z undo | S save | Q quit")
+            if a in PALETTE or a=='Rainbow': self.color=a; self.tool='Pen' if self.tool=='Eraser' else self.tool
+            elif a in {'Pen','Eraser',*SHAPES}: self.tool=a
+            elif a=='Mode':
+                modes=['Whiteboard','Blackboard','Camera'] if self.tracker else ['Whiteboard','Blackboard']
+                self.mode=modes[(modes.index(self.mode)+1)%len(modes)]
+                if self.mode=='Whiteboard' and self.color=='White': self.color='Black'
+                elif self.mode!='Whiteboard' and self.color=='Black': self.color='White'
+            elif a=='Undo': self.board.undo()
+            elif a=='Redo': self.board.redo()
+            elif a=='Clear': self.confirm=True
+            elif a=='Confirm clear': self.board.clear(); self.confirm=False
+            elif a=='Cancel': self.confirm=False
+            elif a=='Brush -': self.brush=max(1,self.brush-2)
+            elif a=='Brush +': self.brush=min(40,self.brush+2)
+            elif a=='Erase -': self.eraser=max(4,self.eraser-4)
+            elif a=='Erase +': self.eraser=min(100,self.eraser+4)
+            elif a=='Sensitivity': self.sensitivity={150:165,165:135,135:150}[self.sensitivity]
+            elif a=='Preview': self.preview=not self.preview
+            elif a=='Skeleton': self.skeleton=not self.skeleton
+            elif a=='Toolbar': self.toolbar=not self.toolbar; self.settings=False; self.hitboxes=[]
+            elif a=='Camera preview': return
+            elif a=='Settings': self.settings=not self.settings; self.toolbar=True
+            elif a=='Export':
+                path=self.out/f'canvas-{time.strftime("%Y%m%d-%H%M%S")}-{time.time_ns()%1000000}.png'; self.board.export(path,self.mode!='Whiteboard'); self.message=f'Saved {path.name}'; return
+            elif a=='Save board': self.board.save(self.out/'board.npz')
+            elif a=='Load board': self.board.load(self.out/'board.npz')
+            self.message=('Tools open' if self.toolbar else 'Tools hidden') if a=='Toolbar' else 'Switched to '+self.mode if a=='Mode' else a
+        except (OSError,ValueError,KeyError) as e: self.message=str(e)[:100]
+    def hit(self,p):
+        for x,y,w,h,a in reversed(self.hitboxes):
+            if x<=p[0]<x+w and y<=p[1]<y+h: return a
+        return None
+    def mouse(self,event,x,y,flags,param):
+        # HighGUI maps mouse coordinates back to the original imshow image.
+        # Keep all hitboxes and drawing coordinates in that same logical space.
+        p=(int(x),int(y)); self.cursor=p
+        if event==cv2.EVENT_LBUTTONDOWN:
+            self.mouse_until=time.monotonic()+1; self.end(False)
+            a=self.hit(p)
+            if a: self.action(a); self.mouse_down=False
+            elif self.inside(p) and not self.confirm and not self.welcome: self.mouse_down=True; self.paint(p)
+        elif event==cv2.EVENT_MOUSEMOVE and self.mouse_down:
+            self.mouse_until=time.monotonic()+1; self.paint(p)
+        elif event==cv2.EVENT_LBUTTONUP and self.mouse_down:
+            self.paint(p); self.end(); self.mouse_down=False; self.mouse_until=time.monotonic()+.5
+    def gesture(self,landmarks,frame,now):
+        if self.mouse_down or now<self.mouse_until: return
+        if self.welcome:
+            if now-self.welcome_at<1.0: return
+            raw=classify([(l.x*frame.shape[1],l.y*frame.shape[0],l.z*frame.shape[1]) for l in landmarks],self.sensitivity) if landmarks and frame is not None else 'Pause'
+            if raw=='Palm':
+                if self.hello_since is None: self.hello_since=now
+                if now-self.hello_since>=HELLO_DWELL: self.start_drawing()
+            else: self.hello_since=None
+            return
+        if self.release_palm:
+            if landmarks and frame is not None:
+                raw=classify([(l.x*frame.shape[1],l.y*frame.shape[0],l.z*frame.shape[1]) for l in landmarks],self.sensitivity)
+                if raw=='Palm': return
+            self.release_palm=False; self.palm_latched=False; self.stability=Stability()
 
+        if not landmarks or frame is None:
+            self.end(False); self.smooth=None; self.cursor=None; self.pose='No hand'; self.stability.update('Pause',now); self.hover=None; return
+        fh,fw=frame.shape[:2]
+        raw=classify([(l.x*fw,l.y*fh,l.z*fw) for l in landmarks],self.sensitivity)
+        self.pose=self.stability.update(raw,now)
+        tip=landmarks[8]; p=np.array([np.clip(tip.x,0,1)*(W-1),np.clip(tip.y,0,1)*(H-1)])
+        self.smooth=p if self.smooth is None else .45*p+.55*self.smooth
+        p=tuple(self.smooth.astype(int)); self.cursor=p
+        if raw=='Palm': self.palm_release_since=None
+        elif self.palm_latched:
+            if self.palm_release_since is None: self.palm_release_since=now
+            if now-self.palm_release_since>=.22: self.palm_latched=False
+        if self.pose=='Palm' and raw=='Palm' and not self.palm_latched and not self.confirm:
+            self.action('Toolbar'); self.palm_latched=True; self.palm_release_since=None
+        if self.pose in ('Draw','Erase') and not self.confirm:
+            self.hover=None; self.paint(p,self.pose=='Erase')
+        else:
+            self.end(commit=raw in ('Select','Pause'))
+            a=self.hit(p) if self.pose=='Select' and raw=='Select' else None
+            if a!=self.hover: self.hover=a; self.hover_since=now; self.hover_done=False
+            if a and not self.hover_done and now-self.hover_since>=SELECT_DWELL:
+                self.action(a); self.hover=a; self.hover_done=True
+    def text(self,img,s,x,y,scale=.48,color=(220,224,231),th=1):
+        cv2.putText(img,str(s),(x,y),cv2.FONT_HERSHEY_SIMPLEX,scale,color,th,cv2.LINE_AA)
+    def button(self,img,x,y,w,h,label,action=None,active=False):
+        action=action or label; self.hitboxes.append((x,y,w,h,action))
+        fill=(91,68,43) if active else (42,39,36)
+        cv2.rectangle(img,(x,y),(x+w-1,y+h-1),fill,-1)
+        cv2.rectangle(img,(x,y),(x+w-1,y+h-1),(142,117,72) if active else (61,56,51),1)
+        self.text(img,label,x+9,y+h//2+5,.45,(244,244,244) if active else (218,222,228))
+        if self.hover==action:
+            cv2.rectangle(img,(x,y),(x+w-1,y+h-1),(190,205,85),2)
+            progress=min(1,(time.monotonic()-self.hover_since)/SELECT_DWELL)
+            cv2.rectangle(img,(x,y+h-3),(x+min(w-1,int(w*progress)),y+h-1),(190,205,85),-1)
+    def logo(self,img,x,y,r=18):
+        cv2.circle(img,(x,y),r,(64,194,236),2,cv2.LINE_AA)
+        pts=np.array([(x-r//2,y+r//3),(x,y-r//2),(x+r//2,y+r//3)],np.int32)
+        cv2.polylines(img,[pts],False,(245,245,245),2,cv2.LINE_AA)
+        cv2.circle(img,(x+r//2,y+r//3),3,(64,194,236),-1,cv2.LINE_AA)
+    def welcome_screen(self,frame,landmarks):
+        self.hitboxes=[]; img=np.full((H,W,3),(29,25,22),np.uint8)
+        t=max(0,time.monotonic()-self.welcome_at)
+        pulse=int(7*(1+math.sin(t*3)))
+        cv2.circle(img,(640,190),75+pulse,(49,52,54),2,cv2.LINE_AA)
+        self.logo(img,640,190,55)
+        def center(text,y,scale,color=(235,235,235),th=1):
+            width=cv2.getTextSize(text,cv2.FONT_HERSHEY_SIMPLEX,scale,th)[0][0]
+            self.text(img,text,(W-width)//2,y,scale,color,th)
+        center('Welcome to AirCanvas',310,1.45,th=2)
+        center('Draw in the air. Create on the canvas.',355,.72,(170,184,195))
+        if t<1.0:
+            center('Getting your canvas ready...',450,.65,(170,184,195))
+            return img
+        center('Say HI using your hand to start',430,.9,(64,194,236),2)
+        center('Raise an open palm and hold briefly',467,.55)
+        progress=0 if self.hello_since is None else min(1,max(0,(time.monotonic()-self.hello_since)/.8))
+        cv2.rectangle(img,(490,490),(790,499),(65,65,65),-1)
+        if progress: cv2.rectangle(img,(490,490),(490+int(300*progress),499),(64,194,236),-1)
+        if frame is not None:
+            cam=cv2.resize(frame,(200,112)); img[520:632,540:740]=cam
+        else: center('Camera unavailable? Use mouse mode.',570,.55)
+        self.button(img,540,655,200,44,'Start drawing','Start drawing',True)
+        center('Enter / click to start manually',731,.48,(155,165,175))
+        return img
+    def render(self,frame,landmarks):
+        if self.welcome: return self.welcome_screen(frame,landmarks)
+        img=np.full((H,W,3),(29,25,22),np.uint8); self.hitboxes=[]
+        self.logo(img,30,29,16)
+        self.text(img,'AirCanvas',53,28,.72,(245,245,245),2)
+        self.text(img,'GESTURE WHITEBOARD',53,47,.31,(145,158,170))
+        self.button(img,202,12,146,36,self.mode+' >','Mode',True)
+        for i,(label,act) in enumerate([('Undo','Undo'),('Redo','Redo'),('Clear','Clear'),('Export PNG','Export'),('Save','Save board'),('Load','Load board')]):
+            self.button(img,360+i*91,12,84,36,label,act)
+        self.text(img,f'{self.fps:.0f} FPS',932,25,.45,(125,215,165))
+        self.text(img,self.pose,932,44,.4,(180,190,200))
+        self.button(img,1092,12,170,36,'Settings' if not self.settings else 'Back to tools','Settings',self.settings)
+        self.button(img,14,66,174 if self.toolbar else 38,30,'Hide tools' if self.toolbar else '>>','Toolbar')
+        if self.toolbar and not self.settings:
+            self.text(img,'DRAWING TOOLS',15,116,.34,(150,164,178))
+            for i,a in enumerate(['Pen','Eraser','Line','Rectangle','Circle']):
+                self.button(img,14+(i%2)*89,126+(i//2)*34,85,29,a,active=self.tool==a)
+            self.text(img,'COLOUR',15,246,.34,(150,164,178))
+            for i,(name,col) in enumerate(PALETTE.items()):
+                xx=14+(i%3)*59; yy=256+(i//3)*32
+                self.button(img,xx,yy,54,27,'',name,active=self.color==name)
+                cv2.circle(img,(xx+27,yy+13),8,col,-1,cv2.LINE_AA)
+                cv2.circle(img,(xx+27,yy+13),9,(150,150,150),1,cv2.LINE_AA)
+            self.button(img,14,322,174,28,'Rainbow colour','Rainbow',self.color=='Rainbow')
+            self.text(img,f'Brush  {self.brush} px',15,372,.43)
+            self.button(img,14,380,85,28,'-','Brush -'); self.button(img,103,380,85,28,'+','Brush +')
+            self.text(img,f'Eraser  {self.eraser} px',15,429,.43)
+            self.button(img,14,437,85,28,'-','Erase -'); self.button(img,103,437,85,28,'+','Erase +')
+        elif self.toolbar:
+            self.text(img,'TRACKING SETTINGS',15,117,.34,(150,164,178))
+            self.button(img,14,130,174,32,'Sensitivity: '+{135:'High',150:'Normal',165:'Low'}[self.sensitivity],'Sensitivity')
+            self.button(img,14,170,174,32,'Camera: '+('On' if self.preview else 'Off'),'Preview',self.preview)
+            self.button(img,14,210,174,32,'Landmarks: '+('On' if self.skeleton else 'Off'),'Skeleton',self.skeleton)
+        if self.toolbar:
+            self.text(img,'GESTURES',15,492,.34,(150,164,178))
+            for i,label in enumerate(['1 finger   Draw','2 fingers  Select','3 fingers  Erase','Fist          Pause','Palm        Tools']):
+                self.text(img,label,15,511+i*19,.39)
+        vx,vy,vw,vh=self.viewport()
+        bg=cv2.resize(frame,(W,H))[vy:vy+vh,vx:vx+vw].copy() if self.mode=='Camera' and frame is not None else np.full((BH,BOARD_WIDTH,3),20 if self.mode=='Blackboard' else 255,np.uint8)
+        if bg.shape[:2]!=(BH,BOARD_WIDTH): bg=cv2.resize(bg,(BOARD_WIDTH,BH))
+        if self.mode=='Camera' and landmarks and self.skeleton:
+            pts=[(int((l.x*W-vx)*BOARD_WIDTH/vw),int((l.y*H-vy)*BH/vh)) for l in landmarks]
+            for a,b in LINKS: cv2.line(bg,pts[a],pts[b],(90,220,160),2)
+        layer=None
+        if self.stroke_tool in SHAPES and self.start is not None:
+            layer=self.board.ink.copy(); self.board.paint(self.start,self.last,self.stroke_color,self.stroke_size,self.stroke_tool,target=layer)
+        img[vy:vy+vh,vx:vx+vw]=cv2.resize(self.board.render(bg,layer),(vw,vh),interpolation=cv2.INTER_AREA)
+        if self.preview:
+            cx,cy=(14,628) if self.toolbar else (1080,620)
+            self.hitboxes.append((cx,cy,174,98,'Camera preview'))
+            cv2.rectangle(img,(cx-2,cy-2),(cx+175,cy+99),(110,115,120),-1)
+            if frame is not None:
+                cam=cv2.resize(frame,(174,98))
+                if landmarks and self.skeleton:
+                    pts=[(int(l.x*174),int(l.y*98)) for l in landmarks]
+                    for a,b in LINKS: cv2.line(cam,pts[a],pts[b],(90,220,160),1,cv2.LINE_AA)
+                img[cy:cy+98,cx:cx+174]=cam
+            else:
+                img[cy:cy+98,cx:cx+174]=(42,39,36); self.text(img,'No camera',cx+15,cy+52,.43)
+
+        self.text(img,'P Pen   E Eraser   Z Undo   Y Redo   M Mode   C Clear   S Export   Q Exit',18,750,.48)
+        self.text(img,self.message,18,780,.48,(130,220,170))
+        if self.confirm:
+            self.hitboxes=[]; overlay=img.copy(); cv2.rectangle(overlay,(0,0),(W,H),(0,0,0),-1); img=cv2.addWeighted(img,.4,overlay,.6,0)
+            cv2.rectangle(img,(420,310),(860,475),(48,42,36),-1); self.text(img,'Clear the entire board?',455,355,.75); self.button(img,455,390,170,48,'Confirm clear'); self.button(img,640,390,170,48,'Cancel')
+        # Draw the pointer last, above the toolbar, preview and modal.
+        if self.cursor is not None:
+            p=self.cursor
+            selecting=self.pose=='Select' or not self.inside(p) or self.confirm
+            erasing=self.pose=='Erase' or self.tool=='Eraser'
+            radius=9 if selecting else max(5,self.eraser//2 if erasing else self.brush//2)
+            cv2.circle(img,p,radius+2,(15,15,15),3,cv2.LINE_AA)
+            cv2.circle(img,p,radius,(255,255,255),3,cv2.LINE_AA)
+            cv2.circle(img,p,radius,(70,220,255) if selecting else (80,155,225),1,cv2.LINE_AA)
+            if selecting:
+                cv2.circle(img,p,2,(70,220,255),-1,cv2.LINE_AA)
+                if self.hover is not None:
+                    progress=1 if self.hover_done else max(0,min(1,(time.monotonic()-self.hover_since)/SELECT_DWELL))
+                    cv2.ellipse(img,p,(radius+5,radius+5),-90,0,360*progress,(70,220,255),2,cv2.LINE_AA)
+        return img
+    def run(self):
+        # Let HighGUI scale the complete frame to its resizable client area.
+        # FREERATIO fills the window, including when maximized on widescreen monitors.
+        cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
+        initial_w, initial_h = W, H
+        try:
+            import tkinter as tk
+            root=tk.Tk(); root.withdraw()
+            scale=max(.25,min(1.0,(root.winfo_screenwidth()-40)/W,(root.winfo_screenheight()-110)/H))
+            initial_w, initial_h = int(W*scale), int(H*scale)
+            root.destroy()
+        except Exception: pass
+        cv2.resizeWindow(WINDOW, initial_w, initial_h)
+        cv2.setMouseCallback(WINDOW,self.mouse)
+        previous=time.monotonic()
+        keys={'p':'Pen','e':'Eraser','z':'Undo','y':'Redo','m':'Mode','c':'Clear','s':'Export','b':'Save board','l':'Load board','r':'Rainbow','+':'Brush +','=':'Brush +','-':'Brush -','v':'Preview','h':'Skeleton','t':'Toolbar','g':'Settings'}
+        try:
             while self.running:
-                success, frame = self.capture.read()
-                if not success:
-                    raise RuntimeError("Camera stopped returning frames.")
-                frame = cv2.flip(frame, 1)
-                height, width = frame.shape[:2]
-                if self.drawing_layer is None or self.drawing_layer.shape[:2] != (height, width):
-                    self.drawing_layer = np.zeros((height, width, 4), dtype=np.uint8)
-
-                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-                timestamp_ms = max(self.last_timestamp_ms + 1, int(time.monotonic() * 1000))
-                self.last_timestamp_ms = timestamp_ms
-                result = self.detector.detect_for_video(image, timestamp_ms)
-
-                self._handle_hand(result, frame)
-                frame = self._composite_ink(frame)
-                self._draw_footer(frame, tracking=bool(result.hand_landmarks))
-                self._draw_interface(frame, tracking=bool(result.hand_landmarks))
-                if self.save_requested:
-                    self._save_board(frame)
-                    self.save_requested = False
-                cv2.imshow(WINDOW_NAME, frame)
-                key = cv2.waitKey(1) & 0xFF
-                if key != 0xFF:
-                    self._handle_key(key)
-                if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
-                    break
+                frame,landmarks=self.tracker.read() if self.tracker else (None,None)
+                now=time.monotonic(); self.fps=.9*self.fps+.1/max(.001,now-previous); previous=now
+                if self.tracker: self.gesture(landmarks,frame,now)
+                image=self.render(frame,landmarks)
+                cv2.imshow(WINDOW,image); k=cv2.waitKey(1)&255
+                if k in (27,ord('q')):
+                    if self.confirm: self.action('Cancel')
+                    else: break
+                elif self.welcome:
+                    if k in (10,13,32): self.start_drawing()
+                elif k==9: self.action('Toolbar')
+                elif chr(k) in keys: self.action(keys[chr(k)])
+                elif chr(k) in '123456': self.action(list(PALETTE)[int(chr(k))-1])
+                if cv2.getWindowProperty(WINDOW,cv2.WND_PROP_VISIBLE)<1: break
         finally:
-            if self.detector is not None:
-                self.detector.close()
-            if self.capture is not None:
-                self.capture.release()
+            if self.tracker: self.tracker.close()
             cv2.destroyAllWindows()
 
+def main():
+    parser=argparse.ArgumentParser(); parser.add_argument('--camera',type=int,default=0); parser.add_argument('--no-camera',action='store_true'); args=parser.parse_args()
+    tracker=None
+    if not args.no_camera:
+        try: tracker=Tracker(args.camera)
+        except Exception as e: print(f'Hand tracking unavailable: {e}. Starting mouse-only mode.')
+    App(tracker,welcome=True).run()
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Draw in the air with a webcam.")
-    parser.add_argument("--camera", type=int, default=0, help="Camera device index (default: 0).")
-    parser.add_argument(
-        "--model",
-        type=Path,
-        default=MODEL_PATH,
-        help=f"MediaPipe hand model path (default: {MODEL_PATH}).",
-    )
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    HandgatureBoard(camera_index=args.camera, model_path=args.model).run()
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__': main()
