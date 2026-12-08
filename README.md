@@ -2,6 +2,7 @@
 <p align="center"><strong>Draw in the air. Create on the canvas.</strong></p>
 <p align="center">A gesture-controlled digital whiteboard built with Python and computer vision.</p>
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Version](https://img.shields.io/badge/version-3.0-blue)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 ![OpenCV](https://img.shields.io/badge/OpenCV-5C3EE8?logo=opencv&logoColor=white)
@@ -70,8 +71,8 @@ Hold an open palm for 0.8 seconds on the welcome screen. Release it before the n
 Clone the repository (or download ZIP from the green **Code** button and extract it):
 
 ```bash
-git clone https://github.com/Kisna122/hand-gesture-control.git
-cd hand-gesture-control
+git clone https://github.com/Kisna122/AirCanvas.git
+cd AirCanvas
 ```
 
 ### 2. Create an environment and install dependencies
@@ -172,7 +173,7 @@ The repository includes 16 offline regression tests covering gesture classificat
 
 ## License
 
-No open-source license has been selected yet. Public visibility does not itself grant permission to reuse or redistribute the source. Third-party dependencies and the downloaded hand-landmark model remain subject to their respective terms.
+AirCanvas is released under the [MIT License](LICENSE). Third-party dependencies and the downloaded hand-landmark model remain subject to their respective terms.
 
 ## Author
 
