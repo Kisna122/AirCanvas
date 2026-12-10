@@ -14,26 +14,19 @@ AirCanvas turns a webcam into a touchless drawing interface. Draw, erase, select
 
 ## Screenshots & demo
 
-*Screenshots and a recorded demonstration will be added after capture. The gallery slots below are reserved for real application screenshots.*
-
 | Welcome screen | Camera mode |
 | :---: | :---: |
-| Screenshot coming soon | Screenshot coming soon |
+| ![Welcome screen](welcome.png) | ![Camera mode](camaramode.png) |
 | **Whiteboard mode** | **Blackboard mode** |
-| Screenshot coming soon | Screenshot coming soon |
-| **Collapsed sidebar** | **Completed drawing** |
-| Screenshot coming soon | Screenshot coming soon |
+| ![Whiteboard mode](whiteboard.png) | ![Blackboard mode](blackboard.png) |
+| **Shape drawing** | **Gesture drawing demo** |
+| ![Shape drawing](shapes.png) | ![Gesture drawing demo](drawing-demo.png) |
 
-<!-- Replace the corresponding placeholders with:
-![Welcome screen](screenshots/welcome.png)
-![Camera mode](screenshots/camera-mode.png)
-![Whiteboard](screenshots/whiteboard.png)
-![Blackboard](screenshots/blackboard.png)
-![Collapsed sidebar](screenshots/sidebar-closed.png)
-![Completed drawing](screenshots/drawing-demo.png)
--->
+### Demo video
 
-**Demo video:** Coming soon.
+[![Watch the AirCanvas demo](drawing-demo.png)](https://github.com/Kisna122/AirCanvas/blob/main/demo.mp4)
+
+[Watch or download the full demo video](https://github.com/Kisna122/AirCanvas/blob/main/demo.mp4) (2 min 29 sec).
 
 ## Features
 
